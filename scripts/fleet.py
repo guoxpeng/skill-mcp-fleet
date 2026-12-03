@@ -86,7 +86,7 @@ import uuid
 
 # ---------------------------------------------------------------- 基础
 
-VERSION = "5.2.10"
+VERSION = "5.2.11"
 PROTOCOL = "2024-11-05"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -113,7 +113,9 @@ FWD_MAX_CONNS = _env_int("FLEET_FWD_MAX_CONNS", 128, 1, 100000)
 #: 但原来的 `MCPClient(url, max(a.timeout, 120))` 拿它去当建连超时，
 #: 于是设备离线时握手要等 120 秒 × 2 次重试 = 4 分钟才报错——
 #: 用户看到的就是「fleet exec 卡死了」。离线判定应该几秒内给出。
-CONNECT_TIMEOUT = 10
+#: v5.2.11：10 → 20。DERP 中继上 200-300ms RTT 加丢包重传，握手
+#: （2 个往返）经常超过 10 秒；20 秒仍能在可接受时间内判定离线。
+CONNECT_TIMEOUT = 20
 
 
 def _connect_timeout(a):
@@ -285,7 +287,7 @@ def _proxy_configured():
                 or os.environ.get("ALL_PROXY") or os.environ.get("all_proxy"))
 
 
-def _opener_for(url, insecure=False):
+def _opener_for(url, insecure=False, cafile=None):
     """内网/本机地址不走 http_proxy：机器上配了代理时，局域网节点会被代理成 404/超时。
 
     例外（tailnet）：100.64.0.0/10 是 Tailscale 的 CGNAT 段，虽然 ipaddress
@@ -293,6 +295,9 @@ def _opener_for(url, insecure=False):
     代理、而这条代理正是通往 tailnet 的唯一通路（托管沙盒的受限隧道代理）
     时，绕过代理等于把 tailnet 节点全部变成「连不上」。所以：
     配了代理 + tailnet 地址 → 交给代理走。
+
+    cafile：指定 CA 证书（PEM）校验 HTTPS 对端——给自签证书的 hub 用。
+    有 cafile 时用它做信任锚（校验主机名）；insecure 仍优先（明确跳过校验）。
     """
     import ipaddress
     import urllib.parse
@@ -310,7 +315,12 @@ def _opener_for(url, insecure=False):
     if direct:
         handlers.append(urllib.request.ProxyHandler({}))
     if urllib.parse.urlsplit(url).scheme == "https":
-        if direct or insecure:
+        if cafile:
+            # 自签证书的 hub：用指定的 CA 做信任锚，主机名照常校验
+            # （证书 SAN 含 IP 与域名，直连 IP 也能验过）。
+            ctx = ssl.create_default_context(cafile=os.path.expanduser(cafile))
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        elif direct or insecure:
             # 本机/局域网节点常为自签证书：仅在本机命令或私网/回环时豁免校验；
             # 公网对端（insecure=False 且非私网）仍使用系统 CA。
             ctx = ssl.create_default_context()
@@ -509,13 +519,15 @@ class _PooledHTTP(object):
 class MCPClient:
     """Streamable HTTP 客户端：initialize → notifications/initialized → tools/*"""
 
-    def __init__(self, url, timeout=30, token="", insecure=False, connect_timeout=None):
+    def __init__(self, url, timeout=30, token="", insecure=False, connect_timeout=None,
+                 cafile=None):
         self.url = url
         self.insecure = bool(insecure)
         self.timeout = timeout
         # 建连/握手用的短超时。和 timeout（请求/命令执行超时）分开，
         # 否则「设备离线」要等满命令超时才知道，`fleet exec` 看起来像卡死。
         self.connect_timeout = float(connect_timeout or min(timeout, CONNECT_TIMEOUT))
+        self.cafile = (cafile or "").strip() or None
         self.sid = None
         self.info = {}
         self.token = (token or "").strip()
@@ -546,10 +558,11 @@ class MCPClient:
                 if ("HTTP 401" in msg or "HTTP 403" in msg or "HTTP 4" in msg
                         or "不是合法 JSON" in msg or "超过上限" in msg):
                     raise
-                # **超时不重试**：握手是几十字节的请求，等满一个建连超时还拿不到
-                # 响应，说明对面根本不在（黑洞地址），再等一轮纯属浪费用户时间。
-                # 连接被拒/重置这类「立刻失败」的错误仍然重试，那才是瞬时抖动。
-                if "超时" in msg:
+                # 超时：只有 retry=True（initialize / tools/list 这类幂等方法）
+                # 才重试一次。DERP 中继上丢包重传会让单次请求偶发超时，
+                # 直接判死等于把瞬时抖动当成节点离线；tools/call 这类会真正
+                # 执行命令的请求 retry=False，永不重试（重试等于把命令跑两遍）。
+                if "超时" in msg and not retry:
                     raise
                 last = e
                 if i + 1 < attempts:
@@ -610,7 +623,8 @@ class MCPClient:
             req = urllib.request.Request(self.url, data=data, method="POST",
                                          headers=headers)
             try:
-                with _opener_for(self.url, insecure=self.insecure).open(
+                with _opener_for(self.url, insecure=self.insecure,
+                                 cafile=self.cafile).open(
                         req, timeout=timeout or self.timeout) as r:
                     if r.headers.get("Mcp-Session-Id"):
                         self.sid = r.headers["Mcp-Session-Id"]
@@ -734,7 +748,7 @@ def _read_capped(resp, limit=READ_CAP):
     return b"".join(chunks)
 
 
-def http_probe(base_url, timeout=8, token="", retries=3):
+def http_probe(base_url, timeout=8, token="", retries=3, cafile=None):
     """GET 副端根路径，拿 {status, server, version, tools, ...}。
 
     隧道刚起来 / 网络抖动时首次请求可能超时，默认重试 3 次（指数退避
@@ -750,7 +764,7 @@ def http_probe(base_url, timeout=8, token="", retries=3):
     last_err = None
     for attempt in range(max(1, retries + 1)):
         try:
-            with _opener_for(base_url).open(req, timeout=timeout) as r:
+            with _opener_for(base_url, cafile=cafile).open(req, timeout=timeout) as r:
                 return json.loads(_read_capped(r).decode("utf-8", "ignore") or "{}")
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
@@ -1103,7 +1117,11 @@ def discover_nodes(agent=None):
         found.setdefault(name, {"url": v.get("url"), "agent": "registry",
                                 "config": REGISTRY,
                                 "description": v.get("description", ""),
-                                "token": v.get("token", "")})
+                                "token": v.get("token", ""),
+                                # v5.2.11：hub 中继（可选）。配了就优先走 hub，
+                                # hub 报节点离线/连不上时回退直连。
+                                "hub_url": v.get("hub_url", ""),
+                                "hub_cafile": v.get("hub_cafile", "")})
     return found
 
 
@@ -1256,7 +1274,8 @@ def resolve_target(target, agent=None, port=3100, sync=None):
             if new:
                 url = new
                 m = dict(m, url=new)
-        return url, m
+        # v5.2.11：meta 里补名字，hub 路由要拿它拼 /mcp/<节点>。
+        return url, dict(m, name=t)
     for n, m in nodes.items():        # 允许 http://... 直接当 key 写进过配置
         if m["url"] == t:
             return m["url"], m
@@ -1278,7 +1297,187 @@ def resolve_target(target, agent=None, port=3100, sync=None):
 def client_for(target, agent=None, port=3100, timeout=30, sync=None):
     """一步到位：target → 带鉴权的 MCPClient。返回 (client, url, meta)。"""
     url, meta = resolve_target(target, agent, port, sync=sync)
-    return MCPClient(url, timeout, token=meta.get("token", "")), url, meta
+    return make_client(url, meta, timeout), url, meta
+
+
+# ---------------------------------------------------------------- phone-home hub
+# v5.2.11：节点配了 hub_url 就优先走 hub 中继（手机主动拨出到 hub 的那条
+# 长连接），hub 明确说节点离线（502）或 hub 本身连不上时回退直连。
+# 只在「请求尚未发给 agent」能确定的失败上回退；超时/504 这类「请求可能
+# 已执行」的失败不回退，避免把一条 exec 跑两遍。
+HUB_NODE_OFFLINE = "HTTP 502"
+
+
+def hub_mcp_url(hub_url, node):
+    """hub 地址 + 节点名 → 主端用的 MCP URL。"""
+    return (hub_url or "").rstrip("/") + "/mcp/" + urllib.parse.quote(str(node))
+
+
+def hub_probe(hub_url, node, token="", timeout=8, cafile=None):
+    """经 hub 探活一个节点：GET {hub}/mcp/<节点>/，返回 agent 的根信息。
+
+    节点离线时 hub 返回 502（抛 MCPError，调用方据此回退直连）；
+    401/403 是鉴权问题，不重试、不回退（直连用的同一个 token，同样会失败）。
+    """
+    import urllib.error
+    base = (hub_url or "").rstrip("/")
+    url = base + "/mcp/" + urllib.parse.quote(str(node)) + "/"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with _opener_for(url, cafile=cafile).open(req, timeout=timeout) as r:
+            return json.loads(_read_capped(r).decode("utf-8", "ignore") or "{}")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise MCPError("HTTP %d %s（鉴权失败，不重试）" % (e.code, e.reason))
+        if e.code == 502:
+            raise MCPError("HTTP 502 节点离线（hub 上没连上 %s）" % node)
+        raise MCPError("HTTP %s %s" % (e.code, e.reason))
+    except urllib.error.URLError as e:
+        raise MCPError("连不上 hub %s（%s）" % (base, e.reason))
+    except socket.timeout:
+        raise MCPError("超时（%ss）" % timeout)
+
+
+def probe_via_hub_or_direct(url, meta, timeout=8, token="", retries=2):
+    """探活：配了 hub 就先走 hub，hub 说节点离线/连不上时回退直连。
+
+    返回 (info, via)：via 是 "hub" 或 "direct"。401/403 直接抛（不回退）。
+    """
+    hub_url = (meta or {}).get("hub_url") or ""
+    if hub_url:
+        cafile = (meta or {}).get("hub_cafile") or ""
+        node = (meta or {}).get("name") or ""
+        try:
+            return hub_probe(hub_url, node, token=token, timeout=timeout,
+                             cafile=cafile or None), "hub"
+        except MCPError as e:
+            msg = str(e)
+            if "鉴权" in msg or "401" in msg or "403" in msg:
+                raise
+            # 节点离线 / hub 连不上 / 超时：回退直连再试一次
+    return http_probe(url, timeout=timeout, token=token, retries=retries), "direct"
+
+
+class HubAwareClient(object):
+    """经 hub 中继的客户端：优先走 hub，失败时按规则回退直连。
+
+    接口与 MCPClient 一致（call / handshake / list_tools / close / info），
+    所以 cmd_exec / cmd_call / cmd_probe 等调用方不用改逻辑。
+    """
+
+    def __init__(self, hub_url, node, token="", timeout=30, connect_timeout=None,
+                 cafile=None, direct_url=None, insecure=False):
+        self.hub_url = (hub_url or "").rstrip("/")
+        self.node = node
+        self.token = (token or "").strip()
+        self.timeout = timeout
+        self.connect_timeout = connect_timeout
+        self.cafile = (cafile or "").strip() or None
+        self.direct_url = direct_url
+        self.insecure = bool(insecure)
+        self._via = "hub"
+        self._hub = MCPClient(hub_mcp_url(self.hub_url, node), timeout,
+                              token=self.token, insecure=insecure,
+                              connect_timeout=connect_timeout, cafile=self.cafile)
+        self._direct = None
+        if direct_url:
+            self._direct = MCPClient(direct_url, timeout, token=self.token,
+                                     insecure=insecure,
+                                     connect_timeout=connect_timeout)
+
+    # -- 透明代理的属性 ----------------------------------------------
+    @property
+    def url(self):
+        return self._active().url
+
+    @property
+    def info(self):
+        return self._active().info
+
+    @property
+    def sid(self):
+        return self._active().sid
+
+    def _active(self):
+        if self._via == "direct" and self._direct is not None:
+            return self._direct
+        return self._hub
+
+    def close(self):
+        try:
+            self._hub.close()
+        except Exception:
+            pass
+        if self._direct is not None:
+            try:
+                self._direct.close()
+            except Exception:
+                pass
+
+    # -- 回退判定 ------------------------------------------------------
+    def _fallback_ok(self, e):
+        """这个失败能不能安全回退直连（请求尚未发给 agent）。"""
+        msg = str(e)
+        if HUB_NODE_OFFLINE in msg:
+            return True     # hub 明确说节点离线
+        if "连不上" in msg and self.hub_url in msg:
+            return True     # hub 本身连不上，请求没发出去
+        return False
+
+    def _try(self, fn_name, *args, **kwargs):
+        """先走 hub；可回退的失败则切直连重试一次。"""
+        if self._via == "direct" or self._direct is None:
+            return getattr(self._active(), fn_name)(*args, **kwargs)
+        try:
+            return getattr(self._hub, fn_name)(*args, **kwargs)
+        except MCPError as e:
+            if not self._fallback_ok(e):
+                raise
+            self._via = "direct"
+            return getattr(self._direct, fn_name)(*args, **kwargs)
+
+    def handshake(self):
+        return self._try("handshake")
+
+    def list_tools(self):
+        return self._try("list_tools")
+
+    def call(self, tool, arguments=None, timeout=None):
+        return self._try("call", tool, arguments, timeout)
+
+
+def make_client(url, meta, timeout=30, connect_timeout=None, insecure=False):
+    """按登记信息建客户端：配了 hub_url 就返回 HubAwareClient，否则 MCPClient。
+
+    hub_cafile 配了但文件不存在时，hub 路由不可用——打一条警告、只走直连，
+    不让一次配错把节点打成「连不上」。
+    """
+    meta = meta or {}
+    hub_url = (meta.get("hub_url") or "").strip()
+    token = (meta.get("token") or "").strip()
+    # 只在 insecure=True 时显式传 insecure：False 是 MCPClient 的默认值，
+    # 旧调用点都不传它；显式传 False 会把只 mock 了 (url, timeout, token,
+    # connect_timeout) 的测试替身撑破（test_usage_525 CallGestureTest）。
+    kwargs = {"connect_timeout": connect_timeout}
+    if insecure:
+        kwargs["insecure"] = True
+    if not hub_url:
+        return MCPClient(url, timeout, token=token, **kwargs)
+    cafile = (meta.get("hub_cafile") or "").strip()
+    if cafile and not os.path.isfile(os.path.expanduser(cafile)):
+        sys.stderr.write("⚠️  hub_cafile 不存在：%s，%s 只走直连（hub 路由已跳过）\n"
+                         % (cafile, meta.get("name") or url))
+        return MCPClient(url, timeout, token=token, **kwargs)
+    node = (meta.get("name") or "").strip()
+    if not node:
+        # 没名字拼不出 /mcp/<节点>，退回直连
+        return MCPClient(url, timeout, token=token, **kwargs)
+    return HubAwareClient(hub_url, node, token=token, timeout=timeout,
+                          connect_timeout=connect_timeout,
+                          cafile=cafile or None, direct_url=url,
+                          insecure=insecure)
 
 
 # ---------------------------------------------------------------- 命令实现
@@ -1348,7 +1547,7 @@ def cmd_tools(a):
             return die("本机没有安装节点，也没指定副端。装节点：sh scripts/install.sh")
         url, meta = got
         shown = meta.get("name") or "本机"
-    c = MCPClient(url, a.timeout, token=meta.get("token", ""))
+    c = make_client(url, meta, a.timeout, connect_timeout=_connect_timeout(a))
     c.handshake()
     tools = c.list_tools()
     if a.json:
@@ -1368,12 +1567,14 @@ def cmd_probe(a):
     print("目标：%s" % url)
     t0 = time.time()
     try:
-        info = http_probe(url, token=meta.get("token", ""))
+        info, via = probe_via_hub_or_direct(url, meta, timeout=a.timeout,
+                                            token=meta.get("token", ""), retries=2)
     except Exception as e:
         return die("GET / 失败：%r\n    排查：确认副端在跑、端口放行、主端网络可达。" % (e,))
-    print(ok("[+] ") + "HTTP 可达（%.0f ms）  server=%s v%s，工具 %s 个"
-          % ((time.time() - t0) * 1000, info.get("server"), info.get("version"), info.get("tools")))
-    c = MCPClient(url, a.timeout, token=meta.get("token", ""))
+    print(ok("[+] ") + "HTTP 可达（%.0f ms）  server=%s v%s，工具 %s 个%s"
+          % ((time.time() - t0) * 1000, info.get("server"), info.get("version"),
+             info.get("tools"), "（经 hub）" if via == "hub" else ""))
+    c = make_client(url, meta, a.timeout, connect_timeout=_connect_timeout(a))
     try:
         c.handshake()
         tools = c.list_tools()
@@ -2653,7 +2854,10 @@ def cmd_ping(a):
             return 1
     t0 = time.time()
     try:
-        info = http_probe(url, timeout=a.timeout, token=meta.get("token", ""), retries=0)
+        # v5.2.11：配了 hub 就先走 hub（手机主动连上来的那条线），
+        # hub 说节点离线/连不上时回退直连；探活本身重试 2 次（抖动不误判）。
+        info, via = probe_via_hub_or_direct(url, meta, timeout=a.timeout,
+                                            token=meta.get("token", ""), retries=2)
     except Exception as e:
         msg = str(e)
         if "鉴权" in msg or "401" in msg or "403" in msg:
@@ -2663,12 +2867,13 @@ def cmd_ping(a):
             print(err("不可达") + "  %s：%s" % (name, _human_net_err(e)))
         return 1
     ms = (time.time() - t0) * 1000
-    print(ok("可达") + "  %s  %s  %.0f ms  %s v%s"
-          % (name, url, ms, info.get("server") or "?", info.get("version") or "?"))
+    print(ok("可达") + "  %s  %s  %.0f ms  %s v%s%s"
+          % (name, url, ms, info.get("server") or "?", info.get("version") or "?",
+             "（经 hub）" if via == "hub" else ""))
     if a.json:
         print(json.dumps({"target": name, "url": url, "reachable": True,
                           "rtt_ms": round(ms, 1), "server": info.get("server"),
-                          "version": info.get("version")},
+                          "version": info.get("version"), "via": via},
                          ensure_ascii=False, indent=2))
     return 0
 
@@ -2979,8 +3184,8 @@ def cmd_exec(a):
                        "     安装：  sh scripts/install.sh\n"
                        "     用别的：fleet exec <名字> \"命令\"（fleet list 看有哪些）")
         url, meta = got
-    c = MCPClient(url, max(a.timeout, 120), token=meta.get("token", ""),
-                  connect_timeout=_connect_timeout(a))
+    c = make_client(url, meta, max(a.timeout, 120),
+                    connect_timeout=_connect_timeout(a))
     c.handshake()
     try:
         text, iserr = c.call("exec", args, timeout=max(a.timeout, 120))
@@ -3597,8 +3802,8 @@ def cmd_call(a):
         if not got:
             return die("本机没有安装节点，也没指定副端。装节点：sh scripts/install.sh")
         url, meta = got
-    c = MCPClient(url, max(a.timeout, 120), token=meta.get("token", ""),
-                  connect_timeout=_connect_timeout(a))
+    c = make_client(url, meta, max(a.timeout, 120),
+                    connect_timeout=_connect_timeout(a))
     c.handshake()
     try:
         text, iserr = c.call(tool, arguments, timeout=max(a.timeout, 120))
@@ -3620,8 +3825,8 @@ def _mcp_client(a, toks=None, target=None):
         if not got:
             raise KeyError("本机没有安装节点，也没指定副端")
         url, meta = got
-    c = MCPClient(url, max(a.timeout, 120), token=meta.get("token", ""),
-                  connect_timeout=_connect_timeout(a))
+    c = make_client(url, meta, max(a.timeout, 120),
+                    connect_timeout=_connect_timeout(a))
     c.handshake()
     return c
 
@@ -4276,6 +4481,17 @@ def cmd_add(a):
     reg = load_registry()
     old = (reg.get("nodes") or {}).get(a.name) or {}
     entry = {"url": url, "description": "mcp-fleet 副端", "token": token}
+    # v5.2.11：hub 中继（可选）。显式给了才覆盖；重新 add 不给时保留旧值。
+    hub_url = (getattr(a, "hub_url", "") or "").strip()
+    hub_cafile = (getattr(a, "hub_cafile", "") or "").strip()
+    if hub_url:
+        entry["hub_url"] = hub_url
+    elif old.get("hub_url"):
+        entry["hub_url"] = old["hub_url"]
+    if hub_cafile:
+        entry["hub_cafile"] = hub_cafile
+    elif old.get("hub_cafile"):
+        entry["hub_cafile"] = old["hub_cafile"]
     # 重新 add 同一台（换地址、换令牌）不该把它踢出原来的组——分组是用户的
     # 组织方式，不是 add 的副产物。显式给了 --group 才覆盖。
     grp = _norm_groups(getattr(a, "group", None) or old.get("groups"))
@@ -4284,6 +4500,8 @@ def cmd_add(a):
     reg.setdefault("nodes", {})[a.name] = entry
     save_registry(reg)
     print(ok("[+] ") + "已登记到 %s" % REGISTRY)
+    if entry.get("hub_url"):
+        print(dim("    hub 中继：%s（优先走 hub，离线时回退直连）" % entry["hub_url"]))
     if grp:
         print(dim("    分组：%s（fleet run --group %s \"命令\"）"
                   % ("、".join(grp), grp[0])))
@@ -7272,6 +7490,10 @@ def build_parser():
     sp.add_argument("--port", type=int, default=3100)
     sp.add_argument("--url", help="完整端点，如 https://xxx.trycloudflare.com/mcp")
     sp.add_argument("--token", help="副端访问令牌（副端开了鉴权必填，会写进 mcp.json 的 headers）")
+    sp.add_argument("--hub-url", default="",
+                    help="phone-home hub 地址，如 https://38.64.56.15:8444（配了就优先走 hub）")
+    sp.add_argument("--hub-cafile", default="",
+                    help="校验 hub 证书的 CA 文件（自签证书用；留空则用系统 CA）")
     sp.add_argument("--agent", default="auto", help="写入哪个 agent 的配置（默认 workbuddy）")
     sp.add_argument("--mcp", help="直接指定 mcp.json 路径")
     sp.add_argument("--no-test", action="store_true", help="跳过连通性测试")

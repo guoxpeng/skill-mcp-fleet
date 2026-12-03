@@ -44,6 +44,8 @@ import locale
 import shlex
 import signal
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -105,7 +107,7 @@ for _stream in (sys.stdout, sys.stderr):
 DEFAULT_CONFIG = {
     "name": "node",             # 副端标识（显示在状态页与 serverInfo）
     "tool_prefix": "",          # 工具名前缀，如 "nas_"；留空则用裸名（exec/read/...）
-    "version": "5.2.10",
+    "version": "5.2.11",
     "sudo_password": "",        # 留空且非 root 时会尝试免密 sudo
     "work_dir": "/",            # 默认工作目录
     "command_timeout": 120,     # 秒
@@ -208,6 +210,16 @@ DEFAULT_CONFIG = {
     # TLS 证书/私钥路径（installer --tls auto 写入）
     "tls_cert": "",
     "tls_key": "",
+    # ---- v5.2.11: phone-home 反向连接（hub）--------------------------------
+    # 本节点主动拨出到 hub（TLS 长连接），hub 把主端请求转发过来。
+    # 留空 = 不启用（直连 HTTP 服务不受影响，仍是 fallback）。
+    # hub_url 格式：host:port 或 tls://host:port（默认端口 8443）。
+    # hub_cafile：校验 hub 证书的 CA（自签 CA 的公开证书）；hub_fingerprint：
+    #  hub 服务端证书的 SHA256 指纹（冒号分隔或连续十六进制），cafile 为空时用它。
+    # 两者都空 = 拒绝启动 hub 连接（不明文、不跳过校验）。
+    "hub_url": "",
+    "hub_cafile": "",
+    "hub_fingerprint": "",
     # 运行模式：off=不启用自对话工具；local=启用提示词与任务记录；
     # assist=允许本机编排器执行只读任务（默认最保守）
     "agent_autonomy": "local",
@@ -2550,6 +2562,8 @@ except Exception:
     LISTEN_PORT = None                # main() 里会按实际监听端口覆盖
 #: 实际绑定地址。None = 还没启动（模块被 import 时），不能拿它下判断。
 LISTEN_HOST = None
+#: 本机 HTTP 服务是否走了 TLS（main() 里按 --tls-cert 设置；hub 本地分发用）。
+_LOCAL_TLS = False
 
 
 def _bound_loopback():
@@ -6003,6 +6017,275 @@ class Handler(BaseHTTPRequestHandler):
         self._empty(204)
 
 
+# ---------------------------------------------------------------- phone-home hub
+# v5.2.11：本节点主动拨出到 hub（TLS 长连接），hub 把主端请求转发过来。
+# 直连 HTTP 服务不受影响（仍是 fallback）；hub 断了本线程指数退避重连。
+HUB_HEARTBEAT_INTERVAL = 20     # hub 每 20s 发 ping
+HUB_READ_TIMEOUT = 65           # 65s 收不到任何帧 = 连接已死，重连
+HUB_MAX_FRAME = 4 * 1024 * 1024
+HUB_BACKOFF_START = 1.0
+HUB_BACKOFF_MAX = 30.0
+HUB_DEFAULT_PORT = 8443
+
+
+def _hub_frame_encode(obj):
+    data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    if len(data) > HUB_MAX_FRAME:
+        raise ValueError("hub 帧过大：%d 字节" % len(data))
+    return struct.pack(">I", len(data)) + data
+
+
+def _hub_recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def _hub_frame_decode(sock):
+    raw = _hub_recv_exact(sock, 4)
+    if raw is None:
+        return None
+    (length,) = struct.unpack(">I", raw)
+    if length > HUB_MAX_FRAME:
+        raise ValueError("hub 帧长度 %d 超过上限" % length)
+    data = _hub_recv_exact(sock, length)
+    if data is None:
+        return None
+    return json.loads(data.decode("utf-8"))
+
+
+def _hub_parse_url(hub_url):
+    """hub_url 解析成 (host, port)：接受 host:port 或 tls://host:port。"""
+    s = (hub_url or "").strip()
+    if s.startswith("tls://"):
+        s = s[6:]
+    if s.startswith("https://"):
+        s = s[8:]
+    if ":" in s:
+        host, _, port = s.rpartition(":")
+        try:
+            return host.strip("[]"), int(port)
+        except ValueError:
+            return s, HUB_DEFAULT_PORT
+    return s, HUB_DEFAULT_PORT
+
+
+class HubClient(object):
+    """反向连接客户端：拨出到 hub，收转发请求，在本机 HTTP 服务上执行后回传。
+
+    - 连接：TLS（cafile 校验 hub 证书；cafile 为空时用 hub_fingerprint 指纹
+      pinning；两者都空则拒绝启动——不明文、不跳过校验）。
+    - 保活：hub 每 20s 发 ping，本端立刻回 pong；65s 收不到任何帧即判死重连。
+    - 重连：指数退避 1s → 2s → 4s → 8s → 16s → 30s（上限），连上后重置。
+    - 分发：每个转发请求单独起线程，在 127.0.0.1 的本机服务上执行
+      （带本机 token；Mcp-Session-Id 等头原样转发），响应经同一连接发回。
+    """
+
+    def __init__(self, hub_url, cafile=None, fingerprint=None):
+        self.hub_url = hub_url
+        self.cafile = (cafile or "").strip()
+        self.fingerprint = (fingerprint or "").strip().lower().replace(":", "")
+        self._stop = threading.Event()
+        self._thread = None
+        self._conn = None
+        self._send_lock = threading.Lock()
+        self._backoff = HUB_BACKOFF_START
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        print("[hub] 反向连接已启动：%s" % self.hub_url, flush=True)
+
+    def stop(self):
+        self._stop.set()
+        self._close_conn()
+
+    def _close_conn(self):
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _send(self, obj):
+        data = _hub_frame_encode(obj)
+        with self._send_lock:
+            conn = self._conn
+            if conn is None:
+                raise NodeOfflineError("hub 连接已断")
+            conn.sendall(data)
+
+    def _run(self):
+        # 启动前校验：cafile 与指纹至少要有一个，否则拒绝（不明文、不跳过校验）。
+        if self.cafile and not os.path.isfile(os.path.expanduser(self.cafile)):
+            print("[hub] hub_cafile 不存在：%s，hub 连接不启动（直连仍可用）"
+                  % self.cafile, flush=True)
+            return
+        if not self.cafile and not self.fingerprint:
+            print("[hub] 未配 hub_cafile 或 hub_fingerprint，hub 连接不启动"
+                  "（直连仍可用）", flush=True)
+            return
+        while not self._stop.is_set():
+            try:
+                self._connect_and_serve()
+            except _HubAuthError as e:
+                # hub 明确拒了鉴权：token 与白名单不一致，重试也没用，等人工修配置。
+                print("[hub] 鉴权被拒：%s，停止重连（检查 hub 白名单与本机 token）"
+                      % e, flush=True)
+                return
+            except Exception as e:
+                print("[hub] 连接断开/失败：%r，%.0fs 后重连" % (e, self._backoff),
+                      flush=True)
+            self._stop.wait(self._backoff)
+            if self._backoff < HUB_BACKOFF_MAX:
+                self._backoff = min(HUB_BACKOFF_MAX, self._backoff * 2)
+
+    def _connect_and_serve(self):
+        host, port = _hub_parse_url(self.hub_url)
+        if not host:
+            raise ValueError("hub_url 为空")
+        # TLS 上下文：cafile 校验；否则指纹 pinning（握手后核对服务端证书）。
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        if self.cafile:
+            ctx.load_verify_locations(cafile=os.path.expanduser(self.cafile))
+        else:
+            # 指纹模式：先用系统 CA 走握手（证书自签会失败），所以改成不校验、
+            # 握手后人工核对指纹——等价于 pinning，证书换了就连不上。
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        raw = socket.create_connection((host, port), timeout=10)
+        try:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        try:
+            sock = ctx.wrap_socket(raw, server_hostname=host)
+        except Exception:
+            raw.close()
+            raise
+        if not self.cafile and self.fingerprint:
+            try:
+                der = sock.getpeercert(binary_form=True)
+            except Exception:
+                der = None
+            got = hashlib.sha256(der).hexdigest() if der else ""
+            if got != self.fingerprint:
+                sock.close()
+                raise _HubAuthError("hub 证书指纹不符（可能换了证书或连错了服务器）")
+        sock.settimeout(HUB_READ_TIMEOUT)
+        self._conn = sock
+        self._backoff = HUB_BACKOFF_START
+        # hello：节点名 + token（hub 按白名单验）
+        self._send({"type": "hello", "node": SERVER_NAME,
+                    "token": CFG.get("auth_token") or ""})
+        first = _hub_frame_decode(sock)
+        if not isinstance(first, dict):
+            raise ValueError("hub 首帧异常（连接被关闭）")
+        if first.get("type") == "error":
+            raise _HubAuthError(first.get("message") or "hub 拒绝连接")
+        if first.get("type") != "hello-ok":
+            raise ValueError("hub 首帧不是 hello-ok：%r" % (first.get("type"),))
+        print("[hub] 已连上 hub（%s），节点 %s" % (self.hub_url, SERVER_NAME),
+              flush=True)
+        # 读帧循环：ping 立刻回 pong；request 起线程分发；pong 仅记活
+        while not self._stop.is_set():
+            try:
+                frame = _hub_frame_decode(sock)
+            except socket.timeout:
+                raise ValueError("65s 未收到 hub 任何帧，连接已死")
+            if frame is None:
+                raise ValueError("hub 关闭了连接")
+            if not isinstance(frame, dict):
+                continue
+            ftype = frame.get("type")
+            if ftype == "ping":
+                try:
+                    self._send({"type": "pong", "ts": frame.get("ts")})
+                except Exception:
+                    raise ValueError("发 pong 失败，连接已断")
+            elif ftype == "pong":
+                pass
+            elif ftype == "request":
+                t = threading.Thread(target=self._dispatch, args=(frame,),
+                                     daemon=True)
+                t.start()
+            elif ftype == "error":
+                raise _HubAuthError(frame.get("message") or "hub 报错")
+            # 其他类型忽略
+
+    def _dispatch(self, frame):
+        """一个转发请求：在本机 HTTP 服务上执行，响应发回 hub。"""
+        rid = frame.get("id") or ""
+        method = (frame.get("method") or "POST").upper()
+        path = frame.get("path") or "/mcp"
+        headers = frame.get("headers") or {}
+        try:
+            body = base64.b64decode(frame.get("body") or "")
+        except Exception:
+            body = b""
+        try:
+            status, rheaders, rbody = self._dispatch_local(method, path, headers, body)
+        except Exception as e:
+            status, rheaders, rbody = 502, {}, ("hub 本地分发失败：%r" % (e,)).encode("utf-8")
+        try:
+            self._send({"type": "response", "id": rid, "status": status,
+                        "headers": rheaders,
+                        "body": base64.b64encode(rbody).decode("ascii")})
+        except Exception:
+            pass    # 连接已断就不用管了，重连后 hub 会重试/报超时
+
+    def _dispatch_local(self, method, path, headers, body):
+        """在 127.0.0.1 的本机服务上执行一次 HTTP 请求。返回 (状态, 头, 体)。"""
+        if not LISTEN_PORT:
+            raise ValueError("本机服务端口未知")
+        scheme = "https" if _LOCAL_TLS else "http"
+        url = "%s://127.0.0.1:%d%s" % (scheme, LISTEN_PORT, path)
+        # 回环不走代理；TLS 时是回环自签，跳过校验（只信本机回环）。
+        handlers = [urllib.request.ProxyHandler({})]
+        if _LOCAL_TLS:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+        data = body if method in ("POST", "PUT", "PATCH", "DELETE") else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", "Bearer " + (CFG.get("auth_token") or ""))
+        for k in ("Content-Type", "Accept", "Mcp-Session-Id"):
+            v = headers.get(k) or headers.get(k.lower())
+            if v:
+                req.add_header(k, v)
+        try:
+            with opener.open(req, timeout=120) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+        except Exception:
+            raise
+
+
+class _HubAuthError(Exception):
+    """hub 明确拒绝鉴权/证书（配置问题，重试无用）。"""
+
+
+class NodeOfflineError(Exception):
+    """hub 连接已断（内部用）。"""
+
+
 def main():
     ap = argparse.ArgumentParser(description="MCP 副端 Agent（零依赖）")
     # 默认只绑本机：要对外服务必须显式写 --host 0.0.0.0。
@@ -6087,11 +6370,13 @@ def main():
         CFG["gateway"] = False
     httpd = FleetHTTPServer((args.host, args.port), Handler)
     # P1-1: TLS 支持
+    global _LOCAL_TLS
     if args.tls_cert and args.tls_key:
         import ssl as _ssl
         ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(args.tls_cert, args.tls_key)
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        _LOCAL_TLS = True
         print("  TLS             : 已启用（证书: %s）" % args.tls_cert)
         _mcp_url = "https://%s:%d/mcp" % (args.host, args.port)
     else:
@@ -6218,6 +6503,20 @@ def main():
                 time.sleep(min(30, remaining))
         threading.Thread(target=_ttl_timer, daemon=True).start()
         print("  TTL 倒计时      : %ds 后自动退出" % ttl)
+
+    # ---- v5.2.11: phone-home 反向连接（hub，可选）-------------------------
+    # hub_url 配了就启动拨出线程；直连 HTTP 服务不受影响（仍是 fallback）。
+    _hub_client = None
+    if (CFG.get("hub_url") or "").strip():
+        try:
+            _hub_client = HubClient(
+                CFG.get("hub_url") or "",
+                cafile=CFG.get("hub_cafile") or "",
+                fingerprint=CFG.get("hub_fingerprint") or "")
+            _hub_client.start()
+            print("  反向连接（hub） : %s" % CFG.get("hub_url"))
+        except Exception as e:
+            print("  [hub] 启动失败：%r（直连仍可用）" % (e,), file=sys.stderr)
 
     try:
         httpd.serve_forever()

@@ -1031,11 +1031,29 @@ class SyncEngine:
     def stop(self):
         self._stop.set()
 
-    def sync_with_peer(self, url, token):
-        """和一个 peer 同步：告诉它我的本地 agent，拉取给我的消息。"""
-        # v5.0.2: 冷却中的 peer 跳过本轮 gossip（死节点不再拖慢同步循环）
-        if not self.health.is_available(url):
-            return None
+    def sync_with_peer(self, url, token, fallback_url=""):
+        """和一个 peer 同步：告诉它我的本地 agent，拉取给我的消息。
+
+        v5.2.11：主地址失败时试备用地址（fallback_url）。典型场景是手机：
+        peer 登记的是 istoreos 的内网地址 192.168.5.2（家里 WiFi 下最快），
+        出门用流量时子网路由不通，改走 tailnet 地址 100.113.145.90。
+        两个地址指向同一台 agent，任一通即算同步成功。
+        """
+        urls = [url]
+        fb = (fallback_url or "").strip()
+        if fb and fb != url:
+            urls.append(fb)
+        for attempt_url in urls:
+            # v5.0.2: 冷却中的 peer 跳过本轮 gossip（死节点不再拖慢同步循环）
+            if not self.health.is_available(attempt_url):
+                continue
+            result = self._sync_with_peer_once(attempt_url, token)
+            if result is not None:
+                return result
+        return None
+
+    def _sync_with_peer_once(self, url, token):
+        """和一个 peer 做一次同步（单地址）。成功返回响应 dict，失败返回 None。"""
         try:
             base = url.rstrip("/")
             for suffix in ["/mcp", "/sse", "/rpc"]:
@@ -1104,8 +1122,10 @@ class SyncEngine:
                 for name, info in peers.items():
                     url = info.get("url", "")
                     token = info.get("token", "")
+                    # v5.2.11：备用地址（fallback_url / alt_url），主地址不通时试它。
+                    fb = (info.get("fallback_url") or info.get("alt_url") or "")
                     if url:
-                        self.sync_with_peer(url, token)
+                        self.sync_with_peer(url, token, fallback_url=fb)
             except Exception:
                 pass
             self._stop.wait(SYNC_INTERVAL)

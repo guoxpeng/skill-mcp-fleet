@@ -1,7 +1,7 @@
 {
   "name": "node",
   "tool_prefix": "",
-  "version": "5.2.10",
+  "version": "5.2.11",
   "sudo_password": "",
   "work_dir": "/",
   "command_timeout": 120,
@@ -31,6 +31,9 @@
   "compat_v5": true,
   "tls_cert": "",
   "tls_key": "",
+  "hub_url": "",
+  "hub_cafile": "",
+  "hub_fingerprint": "",
   "agent_autonomy": "local",
   "max_task_events": 2000,
   "max_audit_bytes": 5242880,

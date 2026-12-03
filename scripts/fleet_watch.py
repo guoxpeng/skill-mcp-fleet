@@ -101,21 +101,32 @@ def probe_node(name, url, agent):
     tailnet POST 拦截不再影响 probe 腿。超时/异常只算该节点本次失败，
     绝不掐断整轮（2026-10-27 11:53/11:54 的生产崩溃教训）。
     """
-    try:
-        r = subprocess.run([sys.executable, FLEET, "ping", name,
-                            "--agent", agent, "--no-sync", "--timeout", "8"],
-                           capture_output=True, text=True, timeout=8)
-        out = (r.stdout or "") + (r.stderr or "")
-        detail = ""
-        for line in out.splitlines():
-            if "可达" in line or "不可达" in line or "失败" in line:
-                detail = line.strip()[:100]
-                break
-        return (r.returncode == 0), False, detail
-    except subprocess.TimeoutExpired:
-        return False, True, "ping 超时（8s）"
-    except Exception as e:
-        return False, False, "ping 异常：%s" % e
+    # v5.2.11：探活重试一次（DERP 中继上单次 GET 偶发超时，重试一次再判），
+    # ping 子进程超时放宽到 30s（cmd_ping 内部已有 2 次重试，最坏约 27s）。
+    last_detail = ""
+    for attempt in (1, 2):
+        try:
+            r = subprocess.run([sys.executable, FLEET, "ping", name,
+                                "--agent", agent, "--no-sync", "--timeout", "8"],
+                               capture_output=True, text=True, timeout=30)
+            out = (r.stdout or "") + (r.stderr or "")
+            detail = ""
+            for line in out.splitlines():
+                if "可达" in line or "不可达" in line or "失败" in line:
+                    detail = line.strip()[:100]
+                    break
+            if r.returncode == 0:
+                return True, False, detail
+            last_detail = detail or "ping 失败"
+        except subprocess.TimeoutExpired:
+            last_detail = "ping 超时（30s）"
+            return False, True, last_detail
+        except Exception as e:
+            last_detail = "ping 异常：%s" % e
+        # 第一次失败且不是超时：等 2 秒再试一次（瞬时抖动不误判）
+        if attempt == 1:
+            time.sleep(2)
+    return False, False, last_detail or "ping 失败"
 
 
 def exec_trial(name, agent):
@@ -127,14 +138,16 @@ def exec_trial(name, agent):
     """
     # 与 probe_node 同理：超时/异常只算本次试调失败，绝不掐断整轮。
     # 可用性未被证明时按失败计（fail closed），不认残留输出。
+    # v5.2.11：超时 20s → 60s。MCP 侧允许 120s，但看门原来 20s 就掐断，
+    # 慢链路上「节点活着但 exec 回得慢」会被误判为不可用。
     try:
         r = subprocess.run([sys.executable, FLEET, "call", name,
                             "--agent", agent, "--no-sync",
                             "--tool", "exec",
                             "--args", '{"command": "echo FLEET_WATCH_OK"}'],
-                           capture_output=True, text=True, timeout=20)
+                           capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
-        return False, "鉴权 exec 超时（20s）"
+        return False, "鉴权 exec 超时（60s）"
     except Exception as e:
         return False, "鉴权 exec 异常：%s" % e
     out = (r.stdout or "") + (r.stderr or "")
