@@ -1114,14 +1114,25 @@ def discover_nodes(agent=None):
                                             "token": _token_from_headers(v)})
             break                     # 每个 agent 只取第一个存在的配置
     for name, v in (load_registry().get("nodes") or {}).items():
+        # v5.2.11：hub 中继（可选）。配了就优先走 hub，
+        # hub 报节点离线/连不上时回退直连。
+        hub_url = (v.get("hub_url") or "").strip()
+        hub_cafile = (v.get("hub_cafile") or "").strip()
+        if name in found:
+            # 登记表是 fleet CLI 自己的权威来源：mcp.json 里没有 hub 字段，
+            # 只用 setdefault 会把登记表里的 hub_url 丢掉（phone-v7 就是这么
+            # 被直连的）。已存在的条目也要把 hub 字段并进去。
+            if hub_url:
+                found[name]["hub_url"] = hub_url
+            if hub_cafile:
+                found[name]["hub_cafile"] = hub_cafile
+            continue
         found.setdefault(name, {"url": v.get("url"), "agent": "registry",
                                 "config": REGISTRY,
                                 "description": v.get("description", ""),
                                 "token": v.get("token", ""),
-                                # v5.2.11：hub 中继（可选）。配了就优先走 hub，
-                                # hub 报节点离线/连不上时回退直连。
-                                "hub_url": v.get("hub_url", ""),
-                                "hub_cafile": v.get("hub_cafile", "")})
+                                "hub_url": hub_url,
+                                "hub_cafile": hub_cafile})
     return found
 
 
